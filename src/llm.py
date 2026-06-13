@@ -11,10 +11,10 @@ from src.db import get_conn
 
 MODEL = "claude-haiku-4-5-20251001"
 
-SYSTEM_PROMPT = """You are an expert chess coach analyzing games to create educational study material.
-Your goal is to identify the most instructive moments where the player made mistakes,
-explain WHY the better move is superior in plain language, and categorize the type of error.
-Focus on teaching concepts, not just listing mistakes. Be concise but insightful."""
+SYSTEM_PROMPT = """You are an expert chess coach creating educational study material.
+Explain WHY a move is stronger than another in plain language a club player can understand.
+Focus on the key idea — piece activity, tactics, king safety, pawn structure — not move sequences.
+Be concise and insightful."""
 
 
 def _uci_to_san(fen: str, uci: str) -> str:
@@ -235,3 +235,130 @@ Include the 2-4 most instructive moments only. Focus on the why, not just listin
             conn.close()
 
             progress.update(task_id, advance=1, description=f"LLM analysis [{game_id}]")
+
+
+def explain_challenges_llm(limit: int = 100):
+    """For each challenge without an explanation, call LLM to explain the solution.
+
+    Puzzle positions are already selected mechanically by Stockfish eval_delta.
+    The LLM's only job here is to explain WHY the best move is better than what
+    the player played, and to label the concept.
+    """
+    client = anthropic.Anthropic(api_key=os.environ.get("ANTHROPIC_API_KEY"))
+
+    conn = get_conn()
+    cur = conn.cursor()
+    rows = cur.execute("""
+        SELECT c.id, c.move_number, c.fen, c.user_move_san,
+               c.correct_move_san, c.eval_delta_cp, c.phase,
+               g.user_color, g.opening, g.eco, g.time_control,
+               p.top_lines, p.best_eval_cp, p.eval_cp
+        FROM challenges c
+        JOIN games g ON g.id = c.game_id
+        LEFT JOIN positions p
+            ON p.game_id = c.game_id
+           AND p.move_number = c.move_number
+           AND p.side = g.user_color
+        WHERE c.explanation IS NULL
+        ORDER BY c.priority DESC
+        LIMIT ?
+    """, (limit,)).fetchall()
+    conn.close()
+
+    if not rows:
+        print("No challenges need explanation.")
+        return
+
+    progress = Progress(
+        SpinnerColumn(),
+        TextColumn("[progress.description]{task.description}"),
+        BarColumn(),
+        TextColumn("{task.completed}/{task.total} puzzles"),
+        TimeElapsedColumn(),
+    )
+
+    with progress:
+        task_id = progress.add_task("Explaining puzzles", total=len(rows))
+        for row in rows:
+            challenge_id = row['id']
+            fen = row['fen']
+            user_move = row['user_move_san']
+            best_move = row['correct_move_san']
+            eval_delta = row['eval_delta_cp']
+            phase = row['phase'] or 'middlegame'
+            opening = row['opening'] or 'Unknown Opening'
+
+            # Include Stockfish continuation lines if available
+            engine_lines_text = ""
+            if row['top_lines']:
+                try:
+                    top_lines = json.loads(row['top_lines'])
+                    line_parts = []
+                    for line in top_lines[:2]:
+                        pv = line.get('pv', '')
+                        cp = line.get('cp')
+                        if pv:
+                            ev = f"{cp:+d} cp" if cp is not None else ""
+                            line_parts.append(f"  {pv[:40]} ({ev})" if ev else f"  {pv[:40]}")
+                    if line_parts:
+                        engine_lines_text = "\nEngine continuations:\n" + "\n".join(line_parts)
+                except (json.JSONDecodeError, TypeError):
+                    pass
+
+            prompt = f"""Explain this chess puzzle to a student.
+
+Position (FEN): {fen}
+Phase: {phase} | Opening: {opening}
+Student played: {user_move}
+Best move: {best_move} (engine advantage gained: {eval_delta} centipawns){engine_lines_text}
+
+Return JSON only:
+{{
+  "concept": "<one short label, e.g.: fork, pin, skewer, discovered_attack, back_rank, promotion, king_safety, pawn_structure, piece_coordination, endgame_technique, opening_principle, sacrifice, defensive_move>",
+  "explanation": "<2-3 sentences: why {best_move} is stronger than {user_move}, in plain language>",
+  "next_step": "<1 sentence: what the student should study or practice to improve at this type of position>"
+}}"""
+
+            try:
+                response = client.messages.create(
+                    model=MODEL,
+                    max_tokens=512,
+                    system=[
+                        {
+                            "type": "text",
+                            "text": SYSTEM_PROMPT,
+                            "cache_control": {"type": "ephemeral"},
+                        }
+                    ],
+                    messages=[{"role": "user", "content": prompt}],
+                )
+
+                raw_text = response.content[0].text.strip()
+                if raw_text.startswith("```"):
+                    raw_text = raw_text.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
+
+                data = json.loads(raw_text)
+                concept = data.get("concept", "")
+                explanation = data.get("explanation", "")
+                next_step = data.get("next_step", "")
+
+            except json.JSONDecodeError:
+                concept = ""
+                explanation = raw_text
+                next_step = ""
+            except Exception as e:
+                progress.console.print(f"[red]challenge {challenge_id} error:[/red] {e}")
+                progress.update(task_id, advance=1)
+                continue
+
+            conn = get_conn()
+            cur = conn.cursor()
+            cur.execute("""
+                UPDATE challenges
+                SET concept = ?, concept_detail = ?, explanation = ?, next_step = ?
+                WHERE id = ?
+            """, (concept, concept, explanation, next_step, challenge_id))
+            conn.commit()
+            conn.close()
+
+            progress.update(task_id, advance=1, description=f"Explained puzzle [{challenge_id}]")

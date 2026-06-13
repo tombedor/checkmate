@@ -1,5 +1,3 @@
-import json
-
 import chess
 
 from src.db import get_conn
@@ -193,103 +191,70 @@ def get_lichess_focus_recommendations(limit: int = 5) -> list[dict]:
     return recommendations
 
 
-def generate_challenges():
-    """Generate challenge records from game_analysis key_moments. Skip already-generated challenges."""
+def generate_challenges(puzzles_per_game: int = 1):
+    """Mechanically select puzzles from Stockfish analysis.
+
+    For each game, picks the position(s) with the highest eval_delta — the move
+    where the player had the most to gain but didn't take it. Explanation fields
+    are left NULL to be filled later by explain_challenges_llm().
+    """
     conn = get_conn()
     cur = conn.cursor()
 
-    # Games already in challenges
     existing_game_ids = {row[0] for row in cur.execute("SELECT DISTINCT game_id FROM challenges")}
 
-    # Fetch game_analysis rows with key_moments
-    rows = cur.execute("""
-        SELECT ga.game_id, ga.key_moments,
-               g.user_color, g.opening, g.eco
-        FROM game_analysis ga
-        JOIN games g ON g.id = ga.game_id
-        WHERE ga.key_moments IS NOT NULL
+    games = cur.execute("""
+        SELECT g.id, g.user_color, g.opening, g.eco
+        FROM games g
+        WHERE EXISTS (
+            SELECT 1 FROM positions p
+            WHERE p.game_id = g.id
+              AND p.user_eval_delta_cp IS NOT NULL
+              AND p.best_move_uci IS NOT NULL
+        )
     """).fetchall()
-
     conn.close()
 
     count = 0
-    for row in rows:
-        game_id = row['game_id']
+    for game in games:
+        game_id = game['id']
         if game_id in existing_game_ids:
             continue
 
-        user_color = row['user_color']
-        opening = row['opening'] or 'Unknown Opening'
-        eco = row['eco'] or ''
+        user_color = game['user_color']
+        opening = game['opening'] or 'Unknown Opening'
+        eco = game['eco'] or ''
 
-        try:
-            key_moments = json.loads(row['key_moments'])
-        except (json.JSONDecodeError, TypeError):
-            continue
+        conn = get_conn()
+        cur2 = conn.cursor()
+        positions = cur2.execute("""
+            SELECT move_number, fen, move_san, best_move_uci,
+                   user_eval_delta_cp, phase
+            FROM positions
+            WHERE game_id = ? AND side = ?
+              AND user_eval_delta_cp IS NOT NULL
+              AND best_move_uci IS NOT NULL
+            ORDER BY ABS(user_eval_delta_cp) DESC
+            LIMIT ?
+        """, (game_id, user_color, puzzles_per_game)).fetchall()
+        conn.close()
 
-        if not key_moments:
-            continue
+        for pos in positions:
+            move_number = pos['move_number']
+            fen = pos['fen']
+            user_move_san = pos['move_san']
+            best_move_uci = pos['best_move_uci']
+            eval_delta = abs(pos['user_eval_delta_cp'])
+            phase = pos['phase'] or 'middlegame'
 
-        for moment in key_moments:
-            move_number = moment.get('move_number')
-            if move_number is None:
-                continue
+            correct_move_san = _uci_to_san(fen, best_move_uci)
+            priority = _phase_priority(phase) * (eval_delta / 100.0)
 
-            user_move_san = moment.get('user_move_san', '')
-            better_move_san = moment.get('better_move_san', '')
-            concept = moment.get('concept', 'general')
-            concept_detail = moment.get('concept_detail', concept)
-            explanation = moment.get('explanation', '')
-            causal_connection = moment.get('causal_connection', '')
-            causal_root_move = moment.get('causal_root_move')
-            next_step = moment.get('next_step', '')
-
-            # Find matching position row
-            conn = get_conn()
-            cur2 = conn.cursor()
-            pos_row = cur2.execute("""
-                SELECT fen, move_san, best_move_uci, user_eval_delta_cp, phase
-                FROM positions
-                WHERE game_id = ? AND move_number = ? AND side = ?
-                LIMIT 1
-            """, (game_id, move_number, user_color)).fetchone()
-            conn.close()
-
-            if not pos_row:
-                continue
-
-            fen = pos_row['fen']
-            phase = pos_row['phase'] or 'middlegame'
-            eval_delta = pos_row['user_eval_delta_cp'] or 0
-            best_move_uci = pos_row['best_move_uci'] or ''
-
-            # Convert best_move_uci to SAN
-            correct_move_san = better_move_san
-            if best_move_uci:
-                san_from_uci = _uci_to_san(fen, best_move_uci)
-                if san_from_uci != best_move_uci:
-                    correct_move_san = san_from_uci
-
-            # Build context string
             context = (
                 f"Move {move_number}, you're playing {user_color} in a {opening}"
                 f"{' (' + eco + ')' if eco else ''}. "
                 f"You played {user_move_san}."
             )
-            if causal_connection:
-                context += f" Note: {causal_connection}"
-
-            # Priority: phase multiplier × magnitude
-            priority = _phase_priority(phase) * (abs(eval_delta) / 100.0)
-
-            # Generate a next_step if not provided by LLM
-            if not next_step:
-                if phase == 'opening':
-                    next_step = "Review your opening repertoire for this line."
-                elif phase == 'endgame':
-                    next_step = "Practice this endgame technique with a training tool."
-                else:
-                    next_step = "Look for similar tactical patterns in your games."
 
             conn = get_conn()
             cur3 = conn.cursor()
@@ -301,10 +266,10 @@ def generate_challenges():
                  root_cause_move)
                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             """, (
-                game_id, move_number, fen, context, concept, concept_detail,
+                game_id, move_number, fen, context, None, None,
                 user_move_san, correct_move_san, best_move_uci,
-                explanation, next_step, phase, abs(eval_delta), priority,
-                causal_root_move,
+                None, None, phase, eval_delta, priority,
+                None,
             ))
             conn.commit()
             conn.close()

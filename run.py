@@ -11,9 +11,8 @@ def _print_pipeline_status(label: str, stats: dict):
         f"{label}: "
         f"{stats['games']} games imported, "
         f"{stats['stockfish_games']} stockfish-analyzed, "
-        f"{stats['llm_games']} llm-summarized, "
-        f"{stats['challenge_games']} games with challenges "
-        f"({stats['challenge_count']} total challenges)"
+        f"{stats['challenge_count']} puzzles selected "
+        f"({stats['llm_games']} explained by LLM)"
     )
 
 
@@ -46,7 +45,7 @@ def main():
     from src.ingest import ingest_pgn
     from src.engine import analyze_games
     from src.scorer import score_games
-    from src.llm import analyze_games_llm
+    from src.llm import explain_challenges_llm
     from src.study_plan import generate_challenges
     from src.render import render_html
 
@@ -78,15 +77,15 @@ def main():
     print("Scoring games by instructiveness...")
     score_games()
 
-    # 5. LLM analysis (ordered by instructiveness score)
-    print(f"Running LLM analysis (up to {args.games} games)...")
-    analyze_games_llm(limit=args.games)
-    _print_pipeline_status("After LLM", get_pipeline_status())
-
-    # 6. Generate challenges
-    print("Generating challenges...")
+    # 5. Select puzzles from Stockfish data (mechanical, no LLM)
+    print("Generating challenges from Stockfish analysis...")
     generate_challenges()
-    _print_pipeline_status("After challenge generation", get_pipeline_status())
+    _print_pipeline_status("After puzzle selection", get_pipeline_status())
+
+    # 6. LLM explains each puzzle (focused per-position explanation)
+    print(f"Generating puzzle explanations with LLM (up to {args.games} puzzles)...")
+    explain_challenges_llm(limit=args.games)
+    _print_pipeline_status("After LLM explanations", get_pipeline_status())
 
     # 7. Render HTML
     print("Rendering study HTML...")

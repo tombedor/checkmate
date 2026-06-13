@@ -111,7 +111,7 @@ def get_pipeline_status() -> dict:
 
     total_games = cur.execute("SELECT COUNT(*) FROM games").fetchone()[0]
     stockfish_games = cur.execute("SELECT COUNT(DISTINCT game_id) FROM positions").fetchone()[0]
-    llm_games = cur.execute("SELECT COUNT(*) FROM game_analysis").fetchone()[0]
+    explained_challenges = cur.execute("SELECT COUNT(*) FROM challenges WHERE explanation IS NOT NULL").fetchone()[0]
     challenge_games = cur.execute("SELECT COUNT(DISTINCT game_id) FROM challenges").fetchone()[0]
     challenge_count = cur.execute("SELECT COUNT(*) FROM challenges").fetchone()[0]
 
@@ -119,7 +119,7 @@ def get_pipeline_status() -> dict:
     return {
         "games": total_games,
         "stockfish_games": stockfish_games,
-        "llm_games": llm_games,
+        "llm_games": explained_challenges,
         "challenge_games": challenge_games,
         "challenge_count": challenge_count,
     }
